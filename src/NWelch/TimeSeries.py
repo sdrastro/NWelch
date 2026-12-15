@@ -4,7 +4,8 @@ from resample.bootstrap import bootstrap
 from scipy.stats import trim_mean
 from finufft import nufft1d3
 from scipy.special import iv # modified Bessel function of the first kind
-from NWelch.input_checks import *
+# from NWelch.input_checks import *
+from input_checks import *
 
 import os
 os.environ['KMP_DUPLICATE_LIB_OK'] = 'True'
@@ -102,7 +103,9 @@ class TimeSeries:
            fgrid (ndarray/None): frequency grid array. Includes 0 and negative frequencies.
            ft (ndarray/None): complex-valued Fourier transform of time series.
            power (ndarray/None): Lomb-Scargle-like power spectrum estimate.
+           win_coeffs (ndarray/None): time-domain window coefficients.
            Welch_pow (ndarray/None): Welch's power spectrum estimate.
+           Welch_win_coeffs(ndarray/None): time-domain window coefficients for Welch segss.
            segmented (bool): if True, Welch's data segments have been defined.
            N_Welch_bootstrap (int): number of bootstrap iteration for Welch's
                white noise false alarm levels.
@@ -133,11 +136,13 @@ class TimeSeries:
         self.Nyq_meddt = 0.5/np.median(self.dt)
         self.Rayleigh = 1. / self.t[(self.N-1)]
         
-        # Frequency grid, Fourier transform, and power spectra are not yet computed
+        # Frequency grid, Fourier transform, windows, and power spectra are not yet computed
         self.fgrid = None
         self.ft = None
         self.power = None
+        self.win_coeffs = None
         self.Welch_pow = None
+        self.Welch_win_coeffs = None
         self.segmented = False # No segmenting done in preparation for Welch's algorithm
         self.N_Welch_bootstrap = 0
         
@@ -304,14 +309,18 @@ class TimeSeries:
             data = data - trendcurve(self.t)
         detrended_data = data
 
-        # Apply window
-        self.window = window
-        if (self.window == 'BlackmanHarris'):
-            self.win_coeffs = BlackmanHarris(self.t)
-        elif (self.window == 'KaiserBessel'):
-            self.win_coeffs = KaiserBessel(self.t)
-        else:
-            self.win_coeffs = np.ones(self.N)
+        # Calculate time-domain window coefficients if it has not been done
+        # Window coefficients may be pre-set by copying another TimeSeries object
+        if self.win_coeffs is None:
+            self.window = window
+            if (self.window == 'BlackmanHarris'):
+                self.win_coeffs = BlackmanHarris(self.t)
+            elif (self.window == 'KaiserBessel'):
+                self.win_coeffs = KaiserBessel(self.t)
+            else:
+                self.win_coeffs = np.ones(self.N)
+
+        # Window the observations
         data = self.win_coeffs * data
 
         # Transform (not normalized)
@@ -352,7 +361,7 @@ class TimeSeries:
             
             
     def get_periodogram(self):
-    """Return dictionary of frequency, periodogram."""
+        """Return dictionary of frequency, periodogram."""
         computed = check_power(self.power)
         if not computed:
             return
@@ -360,7 +369,7 @@ class TimeSeries:
     
     
     def get_Fourier(self):
-    """Return dictionary of frequency, Fourier coefficients - negative frequencies included."""
+        """Return dictionary of frequency, Fourier coefficients - negative frequencies included."""
         computed = check_power(self.power)
         if not computed:
             return
@@ -368,7 +377,7 @@ class TimeSeries:
     
     
     def get_window(self):
-    """Return dictionary of frequency, spectral window - negative frequencies included."""
+        """Return dictionary of frequency, spectral window - negative frequencies included."""
         computed = check_power(self.power)
         if not computed:
             return
@@ -454,7 +463,7 @@ class TimeSeries:
                 c50 = c50_rectangle
             self.Nseg_eff = seg / (1 + 2*c50**2 - (2*c50**2 / seg))
         else:
-            if not check_custom_segments(seg)
+            if not check_custom_segments(seg, self.N):
                 return
             segments = seg
             # Determine whether custom segments are overlapping or not
@@ -487,6 +496,7 @@ class TimeSeries:
         # Build individual segment time series, set weight of each segment
         Nyq_medians = [] # Median Nyquist frequency from each segment
         Rayleighs = [] # Rayleigh resolutions from each segment
+        self.Welch_win_coeffs = [] # Time-domain window coefficients for Welch's segments
         if (window == 'BlackmanHarris'):
             B_6dB = 2.72 # scaled 6 dB Blackman-Harris window main lobe half width
         elif (window == 'KaiserBessel'):
@@ -494,15 +504,23 @@ class TimeSeries:
         else:
             B_6dB = 1.21 # scaled rectangular window main lobe half width
         bandwidths = [] # Real bandwidth of each segment's taper
-        self.s_weights = np.zeros(self.Nseg) # Segments will be weighted by number of data points they cover
+        self.s_weights = np.zeros(self.Nseg) # Segments will be weighted by number of data points
         for i in range(self.Nseg):
             s = range(segments[i,0], segments[i,1])
-            self.s_weights[i] = len(s)-1
+            self.s_weights[i] = len(s)
             seg_Nyq_meddt = 0.5/np.median(self.dt[s[0:len(s)-1]])
             seg_Rayleigh = 1. / (self.t[s[-1]] - self.t[s[0]])
             Nyq_medians.append(seg_Nyq_meddt)
             Rayleighs.append(seg_Rayleigh)
-            bandwidths.append(B_6dB * seg_Rayleigh) 
+            bandwidths.append(B_6dB * seg_Rayleigh)
+            # Window coefficients
+            t_shifted = self.t[s] - self.t[s[0]]
+            if (self.Welch_window == 'BlackmanHarris'):
+                self.Welch_win_coeffs.append(BlackmanHarris(t_shifted))
+            elif (self.Welch_window == 'KaiserBessel'):
+                self.Welch_win_coeffs.append(KaiserBessel(t_shifted))
+            else:
+                self.Welch_win_coeffs.append(np.ones(len(t_shifted)))
         self.Welch_band = np.sum(self.s_weights*bandwidths) / np.sum(self.s_weights)
         self.Welch_Rayleigh = np.min(Rayleighs)
             
@@ -580,11 +598,13 @@ class TimeSeries:
         trend = check_Bool(trend, True)
         norm = check_Bool(norm, True)
 
-        # Get power spectrum associated with each segment
         autospec = []
         fft_input_data = []
         Welch_Fourier_coeffs = []
+
+        # Get power spectrum associated with each segment
         for i in range(self.Nseg):
+            
             sg = range(self.segments[i,0], self.segments[i,1])
             time = self.t[sg] - self.t[sg[0]]
             # Center segment data by subtracting off mean
@@ -600,15 +620,8 @@ class TimeSeries:
                 else:
                     trendcurve = np.poly1d(np.polyfit(time, data.real, 2))
                 data = data - trendcurve(time)
-        
-            # Apply window
-            if (self.Welch_window == 'BlackmanHarris'):
-                win_coeffs = BlackmanHarris(time)
-            elif (self.Welch_window == 'KaiserBessel'):
-                win_coeffs = KaiserBessel(time)
-            else:
-                win_coeffs = np.ones(len(time))
-            data = win_coeffs * data
+                
+            data = self.Welch_win_coeffs[i] * data  # Apply window
             fft_input_data.append(data)
             # Segment transform (not normalized)
             seg_ft = nfft(time, data, self.Welch_fgrid)

@@ -2,6 +2,8 @@
 #    check is repeated in multiple functions, put it here to
 #    clean up the quantitative code
 
+import numpy as np
+
 
 # Check that a keyword is a string
 def check_string(keyword):
@@ -9,16 +11,18 @@ def check_string(keyword):
 
 
 # Check for gradient-free red noise model fitting method
-def minimize_method_check(minimize_method):
+def minimize_method_check(minimize_method, quiet=False):
     if not check_string(minimize_method):
-        print('minimize_method must be a string.')
-        print('Defaulting to Nelder-Mead.')
+        if not quiet:
+            print('minimize_method must be a string.')
+            print('Defaulting to Nelder-Mead.')
         minimize_method = 'Nelder-Mead'
     else:
         if not ((minimize_method == 'Nelder-Mead') or \
              (minimize_method == 'TNC') or (minimize_method == 'Powell')):
-            print('Choose gradient-free method: Nelder-Mead, TNC, or Powell.')
-            print('Defaulting to Nelder-Mead.')
+            if not quiet:
+                print('Choose gradient-free method: Nelder-Mead, TNC, or Powell.')
+                print('Defaulting to Nelder-Mead.')
             minimize_method = 'Nelder-Mead'
     return minimize_method
 
@@ -40,7 +44,7 @@ def array_check(arr1, arr2, domain='time'):
         ValueError.
     """
     valid_domain = (domain == 'time') or (domain == 'frequency')
-    if not valid domain:
+    if not valid_domain:
         print("Domain choices are 'time' or 'frequency'. Defaulting to time.")
         domain = 'time'
     if domain == 'time':
@@ -163,7 +167,7 @@ def check_Nyquist(Nyquist):
 
 
 def check_int_segments(seg):
-"""check for valid integer number of segments."""
+    """check for valid integer number of segments."""
 
     try:
         valid_seg = (seg >= 2)
@@ -175,13 +179,13 @@ def check_int_segments(seg):
     return True
 
 
-def check_custom_segments(seg):
+def check_custom_segments(seg, N):
     """check for valid custom segmentation format."""
     
     try:
         valid_seg = (isinstance(seg, np.ndarray) and (seg.ndim == 2) and \
                     (seg.shape[1] == 2) and (np.issubdtype(seg[0,0], int)) \
-                    and (seg[-1,1] <= self.N))
+                    and (seg[-1,1] <= N))
         if not valid_seg:
             raise TypeError
     except TypeError:
@@ -237,27 +241,30 @@ def check_linewidth(lw):
 
 
 # Check for valid tolerance
-def check_tol(tol):
+def check_tol(tol, quiet=False):
     if (not isinstance(tol, float)) or (tol >= 1) or (tol <= 0):
-        print('Invalid tolerance. Defaulting to 1e-8.')
+        if not quiet:
+            print('Invalid tolerance. Defaulting to 1e-8.')
         tol = 1e-8
     return tol
 
 
 # Check for valid 2-d objective plot limits (red noise fit)
-def check_oplot_limits(oplot_limits, model_type):
+def check_oplot_limits(oplot_limits, model_type, quiet=False):
     defaults_pl = np.array([[-3, 0], [-3, 3]])
     defaults_ar1 = np.array([[0.001, 1], [0.5, 1.5]])
     if model_type == 'ar1':
         defaults = defaults_ar1
     else:
         defaults = defaults_pl
-    if not isinstance(oplot_limits, ndarray):
-        print('oplot_limits must be ndarray. Setting defaults.')
+    if not isinstance(oplot_limits, np.ndarray):
+        if not quiet:
+            print('oplot_limits must be ndarray. Setting defaults.')
         oplot_limits = defaults
     elif oplot_limits.shape != (2,2):
-        print('oplot_limits must be ndarray of [[xlow, xhigh], [ylow, yhigh]].')
-        print('Setting defaults.')
+        if not quiet:
+            print('oplot_limits must be ndarray of [[xlow, xhigh], [ylow, yhigh]].')
+            print('Setting defaults.')
         oplot_limits = defaults
     else:
         pass
@@ -274,16 +281,28 @@ def check_red_noise_type(red_type):
 
 
 # Check for valid model parameter guesses
-def check_param_guesses(guesses):
+def check_param_guesses(guesses, quiet=False):
     error_message = 'Parameter guesses not understood. Must be numpy array' \
                     +'\n or list of length 2. Setting defaults.'
-    if not (isinstance(guesses, np.ndarray) or isinstance(guesses, list)):
-        print(error_message)
+    if ((not isinstance(guesses, np.ndarray)) and (not isinstance(guesses, list))):
+        if not quiet:
+            print(error_message)
         return False
-    elif (len(guesses) != 2) or (type(guesses[0]) != float) \
-                  or type(guesses[1] != float):
-        print(error_message)
+    elif (len(guesses) != 2) or \
+         (not isinstance(guesses[0], float) \
+          and not isinstance(guesses[0], int)) \
+          or (not isinstance(guesses[1], float) \
+              and not isinstance(guesses[1], int)):
+        if not quiet:
+            print(error_message)
         return False
     else:
         return True
-        
+
+
+def check_start_gridpoint(sg, quiet=False):
+    if not (isinstance(sg, int) and (sg >= 0)):
+        if not quiet:
+            print('Invalid start gridpoint for red noise fit. Defaulting to 1.')
+        sg = 1
+    return sg

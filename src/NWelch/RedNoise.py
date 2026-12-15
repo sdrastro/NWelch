@@ -1,7 +1,10 @@
 import numpy as np
 import matplotlib.pyplot as plt
+from matplotlib import colors
 from scipy.optimize import minimize
-from NWelch.input_checks import *
+from copy import deepcopy
+from TimeSeries import TimeSeries
+from input_checks import *
 
 plt.rcParams.update({"font.size":16, "axes.labelsize":16, 
                      "font.family":"sans-serif", "font.sans-serif":"Arial"})
@@ -30,7 +33,7 @@ def gen_ar1(time, phi, sigma):
 
     dt = np.diff(time)
     N = len(time)
-    zeta = np.random.randn(N)
+    zeta = sigma * np.random.randn(N)
     ar1real = np.zeros(N)
     ar1real[0] = zeta[0]
     for i in range(N-1):
@@ -42,13 +45,14 @@ def gen_pl(time, expt, logcoeff, fgrid):
     """generate a time-domain realization from a power law spectrum."""
     
     N = len(time)
+    k = len(fgrid)
     Delta_f = fgrid[1] - fgrid[0]
     specmodel = plspec(fgrid, expt, logcoeff)
-    randphases = 2*np.pi * np.random.random(N)
+    randphases = 2*np.pi * np.random.random(k)
     plreal = np.zeros(N)
     for i in range(N):
         plreal[i] = np.sum(np.sqrt(specmodel * 2*np.pi*Delta_f) * \
-           np.cos(2*np.pi * fgrid * time[i] + randphases[i]))
+           np.cos(2*np.pi * fgrid * time[i] + randphases))
     return plreal
     
 
@@ -71,14 +75,12 @@ def wnll_pl(params, frequency, specest):
 # Class begins here
 
 class RedNoise:
-"""methods for calculating red noise-based false alarm levels."""
+    """methods for calculating red noise-based false alarm levels."""
 
-    def __init__(self, t, obs, err, fgrid, specest, Welch=False, segs=None, 
-                 red_noise_type='ar1', method='Nelder-Mead', tol=1e-8, 
-                 trend=True, trend_type='linear', start_gridpoint=1, 
-                 oplot_limits=np.array([[0.001, 1], [0.5, 1.5]])
-                 window='None'):
-
+    def __init__(self, tsinp, err, Welch=False, red_noise_type='ar1', 
+                 method='Nelder-Mead', tol=1e-8, start_gridpoint=1, 
+                 oplot_limits=np.array([[0.001, 1], [0.5, 1.5]]),
+                 quiet=False):
         """set time series, power spectrum estimate, and fit parameters for red noise FALS.
 
         If RedNoise functions are called from NWelch, this RedNoise object is created
@@ -88,94 +90,98 @@ class RedNoise:
         set fitting parameters. Defaults are provided.
 
         Args:
-            t (ndarray): array of observation time stamps.
-            obs (ndarray): array containing observed data.
-            err (ndarray): array containing error bars.
-            fgrid (ndarray): frequency grid for power spectrum estimate.
-            specest (ndarray): power spectrum estimate. Can come from NWelch or another module.
+            tsinp (ndarray): input TimeSeries object.
+            err (ndarray): array containing observation error bars.
 
         Kwargs:
-            Welch (bool): if True, the power spectrum was computed with Welch's method.
-            segs (None/ndarray): 2d ndarray containing segment start and end indices.
-                                 Ignored if Welch=False.
+            Welch (bool): if True, fit red noise model to Welch's power spectrum estimate.
             red_noise_type (str): type of model to fit; options are 'ar1' or 'powerlaw'.
             method (str): Whittle NLL minimization method used by scipy.optimize.minimize.
             tol (float): tolerance for fit convergence.
-            trend (bool): if True, subtract a long-term trend before calculating FALs.
-            trend_type (str): type of trend to subtract. Options are 'linear' or 'quadratic'.
             start_gridpoint (int): lowest gridpoint index for fit; set >=1 to exclude f=0.
             oplot_limits (ndarray): axis limits for pseudocolor plot of NLL(param1, param2).
-            window (str): type of window to apply when calculating FALs. Options are
-                          'None', 'BlackmanHarris', 'KaiserBessel'.
+            quiet (bool): if False, print out parameter error messages.
 
         Attributes:
-            t (ndarray): array of observation time stamps.
-            obs (ndarray): array containing observed data.
-            err (ndarray): array containing error bars.
-            fgrid (ndarray): frequency grid for power spectrum estimate.
-            specest (ndarray): power spectrum estimate.
+            ts (TimeSeries): TimeSeries object with standardized observations.
+            err (ndarray): array containing observation error bars.
             Welch (bool): whether power spectrum was computed with Welch's method.
-            segs (None/ndarray): 2d ndarray containing Welch segment start and end indices.
             red_noise_type (str): type of red noise model to fit.
             method (str): Whittle NLL minimization method used by scipy.optimize.minimize.
             tol (float): tolerance for fit convergence.
-            trend (bool): whether to subtract a long-term trend before calculating FALs.
-            trend_type (str): type of trend to subtract.
             start_gridpoint (int): lowest gridpoint index for fit.
             oplot_limits (ndarray): axis limits for pseudocolor plot of NLL(param1, param2).
-            window (str): type of window to apply when calculating FALs.
+            fgrid (ndarray): frequency grid for noise model calculations.
+            specest (ndarray): estimated power spectrum.
+            trend (bool): whether or not to detrend time series.
+            trend_type (str): type of time series detrending, 'linear' or 'quadratic'.
+            combine_mode (str): how to combine segment spectra for Welch's, 'median' or 'mean'.
 
         Raises:
-            ValueError: if t, obs, and err OR fgrid and specest don't have same lengths.
-            ValueError: if seg does not define statistically reasonable segments.
+            ValueError: if tsinp.t and err don't have the same lengths.
         """
+        
         try:
-            if not array_check(t, obs, domain='time'):
-                raise ValueError
-        except ValueError:
-            return
-        try:
-            if not array_check(t, err, domain='time'):
-                raise ValueError
-        except ValueError:
-            return
-        try:
-            if not array_check(fgrid, specest, domain='frequency'):
+            if not array_check(tsinp.t, err, domain='time'):
                 raise ValueError
         except ValueError:
             return
 
-        self.t = t
-        self.obs = obs
-        self.err = err
-        self.fgrid = fgrid
-        self.specest = specest
-            
-        self.Welch = check_Bool(Welch, False)
-        if self.Welch:
-            if not check_custom_segments(seg):
+        self.err = err / np.std(tsinp.obs) # Standardize error bars
+        Welch = check_Bool(Welch, False)
+        if Welch:
+            if not check_Welch_power(tsinp.Welch_pow):
                 return
-        self.segs = segs
-        self.window = window_check(window)
+        else:
+            if not check_power(tsinp.power):
+                return
+        self.Welch = Welch
                 
-        self.red_noise_type = check_red_model_type(red_noise_type)
-        self.method = minimize_method_check(method)
-        self.tol = check_tol(tol)
-        self.oplot_limits = check_oplot_limits(oplot_limits)
+        self.red_noise_type = check_red_noise_type(red_noise_type)
+        self.method = minimize_method_check(method, quiet=quiet)
+        self.tol = check_tol(tol, quiet=quiet)
+        self.oplot_limits = check_oplot_limits(oplot_limits, self.red_noise_type, quiet=quiet)
+        self.start_gridpoint = check_start_gridpoint(start_gridpoint, quiet=quiet)
 
+        # TimeSeries object that will be used for the red noise analysis
+        # observations are standardized to have variance 1
+        ts = deepcopy(tsinp)
+        ts.obs = ts.obs / np.std(tsinp.obs)
 
-    def model_fit(self, guess_pars, red_noise_type='ar1', plot_fit=True, 
-                  plot_objective=True, print_result=True):
+        if self.Welch:
+            self.trend = tsinp.Welch_trend
+            self.trend_type = tsinp.Welch_trend_type
+            self.combine_mode = tsinp.mode
+            ts.Welch_powspec(trend=self.trend, trend_type=self.trend_type, 
+                             mode=self.combine_mode)
+            pspec = ts.get_Welch()
+            self.fgrid = pspec['frequency']
+            self.specest = pspec['Welch_power']
+            
+        else:
+            self.trend = tsinp.trend
+            self.trend_type = tsinp.trend_type
+            self.fgrid = tsinp.powfgrid
+            ts.pow_FT(window=tsinp.window, trend=self.trend, 
+                      trend_type=self.trend_type, N_bootstrap=0, quiet=True)
+            self.specest = ts.get_periodogram()['periodogram']
+
+        self.ts = ts
+    
+
+    def model_fit(self, guess_pars, red_noise_type=None, plot_fit=True, 
+                  plot_objective=True, print_result=True, quiet=False):
         """Find best-fit parameters for red noise model.
     
         Args:
             guess_pars (ndarray/list): initial guesses for parameters.
     
         Kwargs:
-            red_noise_type (str): type of red noise model to fit, ar1 or powerlaw.
+            red_noise_type (str/None): type of red noise model to fit, ar1 or powerlaw.
             plot_fit (bool): if True, display estimated spectrum with best-fit model.
             plot_objective (bool): if True, display objective function plots from fitting.
             print_result (bool): if True, print best-fit parameters and convergence info.
+            quiet (bool): if False, print warnings about input parameters.
     
         Returns:
             ndarray: best-fit model parameters.
@@ -185,8 +191,12 @@ class RedNoise:
         # Keyword checks
         plot_fit = check_Bool(plot_fit, True)
         plot_objective = check_Bool(plot_objective, True)
-        print_result = check_Bool(display_result, True)
-        if not check_param_guesses(guess_pars):
+        print_result = check_Bool(print_result, True)
+        if red_noise_type is None:
+            red_noise_type = self.red_noise_type
+        else:
+            red_noise_type = check_red_noise_type(red_noise_type)
+        if not check_param_guesses(guess_pars, quiet=quiet):
             if red_noise_type == 'ar1':
                 guess_pars = ar1_param_guesses
             else:
@@ -199,17 +209,19 @@ class RedNoise:
         if red_noise_type == 'ar1':
             wnll = wnll_ar1
             bounds = bnds_ar1
+            specmod = ar1spec
         else:
-            wnll = wnll_powerlaw
+            wnll = wnll_pl
             bounds = bnds_pl
+            specmod = plspec
+
+        fr = self.fgrid[self.start_gridpoint:]
+        sp = self.specest[self.start_gridpoint:]
     
         #Callback function to store Whittle NLLs of each minimize iteration
         objective_values = []
         def keep_NLL(x):
-            objective_values.append(wnll(x))
-
-        fr = self.fgrid[self.start_gridpoint:]
-        sp = self.specest[self.start_gridpoint:]
+            objective_values.append(wnll(x, fr, sp))
     
         # Minimization             
         estspec_wnll = minimize(wnll, guess_pars, args=(fr, sp),
@@ -218,15 +230,15 @@ class RedNoise:
     
         # Printing results
         if print_result:
-            if self.model_type == 'ar1':
+            if red_noise_type == 'ar1':
                 print("----------- AR(1) FITTING RESULTS ----------")
-                print("Phi = %0.2f"%(estspec_wnll.x[0]))
-                print("Sigma = %0.2f"%(estspec_wnll.x[1]))
+                print("Phi = %0.3f"%(estspec_wnll.x[0]))
+                print("Sigma = %0.3f"%(estspec_wnll.x[1]))
             else:
                 print("----------- Power law FITTING RESULTS ----------")
-                print("Exponent = %0.2f"%(estspec_wnll.x[0]))
-                print("Coefficient = %0.2f"%(np.exp(estspec_wnll.x[1])))
-            print("Whittle NLL = %0.2f"%(estspec_wnll.fun))
+                print("Exponent = %0.3f"%(estspec_wnll.x[0]))
+                print("Natural log of coefficient = %0.3f"%(estspec_wnll.x[1]))
+            print("Whittle NLL = %0.3f"%(estspec_wnll.fun))
 
         if red_noise_type == 'ar1':
             loglog=False
@@ -235,27 +247,30 @@ class RedNoise:
             
         # Plot best-fit model
         if plot_fit:
-            plot_bestfit(estspec_wnll.x, red_noise_type=red_noise_type, loglog=loglog)
+            self.plot_bestfit(estspec_wnll.x, red_noise_type=red_noise_type, loglog=loglog)
     
         # Plot objective function diagnostics
         if plot_objective:
-            plot_objective(objective_values, self.oplot_limits, red_noise_type=red_noise_type)
+            self.plot_objective(objective_values, self.oplot_limits, red_noise_type=red_noise_type)
     
-        return estspec_wnll.x, estspec_wnll.fun
+        return estspec_wnll.x, estspec_wnll.fun, specmod(fr, *estspec_wnll.x)
 
 
-    def plot_bestfit(model_pars, red_noise_type='ar1', loglog=False)
+    def plot_bestfit(self, model_pars, red_noise_type=None, loglog=False):
         """Plot estimated power spectrum with best-fit model.
     
         Args:
             model_pars (ndarray): parameters of best-fit model.
     
         Kwargs:
-            red_noise_type (str): name of red noise model, ar1 or powerlaw.
+            red_noise_type (str/None): name of red noise model, ar1 or powerlaw.
             loglog (bool): if True, make a loglog plot, otherwise it will be semilog-y.
         """
-        red_noise_type = check_red_noise_type(red_noise_type)
-        loglog = check_bool(loglog, False)
+        if red_noise_type is None:
+            red_noise_type = self.red_noise_type
+        else:
+            red_noise_type = check_red_noise_type(red_noise_type)
+        loglog = check_Bool(loglog, False)
         sg = self.start_gridpoint
     
         plt.figure(figsize=(10,6))
@@ -271,15 +286,23 @@ class RedNoise:
         else:
             plt.plot(self.fgrid[sg:], plspec(self.fgrid[sg:], *model_pars), 
                      color='purple', label='Power-law fit')
-        plt.grid(axis="both")
+        plt.grid(color='0.85')
         plt.xlabel('Frequency')
         plt.ylabel('Power spectral density')
         plt.legend(loc='lower left', fontsize='small', ncol=2,
                    facecolor='white', framealpha=1)
-    
+
+
+    # Use this function to reset the objective function plot limits
+    def set_oplot_limits(self, oplot_limits, quiet=False):
+        """Reset objective function plot limits."""
+        
+        self.oplot_limits = check_oplot_limits(oplot_limits, self.red_noise_type, 
+                                               quiet=quiet)
+
     
     # Plot objective function and minimization check
-    def plot_objective(objective_values, oplot_limits, red_noise_type):
+    def plot_objective(self, objective_values, oplot_limits, red_noise_type):
         """Diagnostic plots of fit results.
         
         Four panels: objective function vs. number ofiterations,
@@ -288,23 +311,30 @@ class RedNoise:
     
         Args:
             objective_values (list): Whittle NLL values at each iteration returned by model_fit.
-            oplot_limits (ndarray): parameter space limits for plots.
-            red_noise_type (str): type of red noise model fitted (ar1 or powerlaw).
+            oplot_limits (ndarray): axis boundaries for objective function plots.
+            red_noise_type (str/None): type of red noise model. If set, 'ar1' or 'powerlaw'
         """
-    
+
+        if red_noise_type is None:
+            red_noise_type = self.red_noise_type
+        else:
+            red_noise_type = check_red_noise_type(red_noise_type)
+            
         x = np.linspace(oplot_limits[0][0], oplot_limits[0][1], 100)
         y = np.linspace(oplot_limits[1][0], oplot_limits[1][1], 100)
         X, Y = np.meshgrid(x, y)
         sg = self.start_gridpoint
+
+        if red_noise_type == 'ar1':
+            wnll = wnll_ar1
+        else:
+            wnll = wnll_pl
     
         ofunc = np.zeros((len(x),len(y)))
         for i in range(len(x)):
             for j in range(len(y)):
                 pars = np.array([X[i,j], Y[i,j]]) 
-                if red_noise_type == 'ar1':
-                    ofunc[i,j] = wnll_ar1(pars, self.fgrid[sg:], self.specest[sg:])
-                else:
-                    ofunc[i,j] = wnll_powerlaw(pars, self.fgrid[sg:], self.specest[sg:])
+                ofunc[i,j] = wnll(pars, self.fgrid[sg:], self.specest[sg:])
     
         min_idx = np.unravel_index(np.argmin(ofunc), ofunc.shape)
         min_x = X[min_idx]
@@ -314,16 +344,16 @@ class RedNoise:
         param2 = min_y
         obj_func1 = np.zeros(len(x))
         for i in range(len(x)):
-            obj_func1[i]= wnll_ar1([x[i], param2])
+            obj_func1[i]= wnll([x[i], param2], self.fgrid[sg:], self.specest[sg:])
     
         param1 = min_x
         obj_func2 = np.zeros(len(y))
         for i in range(len(y)):
-            obj_func2[i]= wnll_ar1([param1, y[i]])
+            obj_func2[i]= wnll([param1, y[i]], self.fgrid[sg:], self.specest[sg:])
     
         #Plotting the 4 plots together
     
-        if red_noise_type='ar1':
+        if red_noise_type=='ar1':
             xlabel = r"$\phi$"
             ylabel = r"$\sigma$"
         else:
@@ -340,10 +370,13 @@ class RedNoise:
         ax1.plot(objective_values)
         ax1.set_xlabel("Number of iterations")
         ax1.set_ylabel(whitnllstr)
+        ax1.grid(color='0.85')
     
         # Plot 2: 2D objective function vs. parameters
-        levels = np.logspace(np.log10(np.min(ofunc)),           
-                             np.log10(np.max(ofunc)), 20)
+        logrange = np.log10(np.max(ofunc) - np.min(ofunc))
+        #levels = np.logspace(np.log10(np.min(ofunc)),           
+        #                      np.log10(np.max(ofunc)), 20)
+        levels = np.logspace(0, logrange, 20) + np.min(ofunc)
         norm = colors.BoundaryNorm(boundaries=levels, ncolors=256)
         ax2.pcolormesh(X, Y, ofunc, norm = norm)
         c0 = ax2.scatter(min_x, min_y, color='red', marker='o', s=10)
@@ -356,15 +389,17 @@ class RedNoise:
         ax3.scatter(x[np.argmin(obj_func1)], np.min(obj_func1), color="black")
         ax3.set_xlabel(xlabel)
         ax3.set_ylabel(whitnllstr)
+        ax3.grid(color='0.85')
     
         # Plot 4: Objective function vs. parameter 2
         ax4.plot(y,obj_func2)
         ax4.scatter(y[np.argmin(obj_func2)], np.min(obj_func2), color="black")
         ax4.set_xlabel(ylabel)
         ax4.set_ylabel(whitnllstr)
+        ax4.grid(color='0.85')
 
 
-    def choose_noise_model(plot=True, print_result=True, oplot_limits_ar1=None,
+    def choose_noise_model(self, plot=True, print_result=True, oplot_limits_ar1=None,
                            oplot_limits_pl=None):
         """Automatically determine most appropriate noise model.
     
@@ -379,58 +414,50 @@ class RedNoise:
             plot (bool): if True, plot the best-fit models and objective functions.
             print_result (bool): if True, print fitting results.
             oplot_limits_ar1 (bool): objective function plots for AR(1) model.
-            oplot-limits_pl (bool): objevtive function plots for power law model.
+            oplot-limits_pl (bool): objective function plots for power law model.
         """
     
-        plot = check_bool(plot, True)
-        print_result = check_bool(print_result, True)
-        oplot_limits_ar1 = check_oplot_limits(oplot_limits_ar1, 'ar1')
-        oplot_limits_pl = check_oplot_limits(oplot_limits_pl, 'powerlaw')
-    
-        ar1_nll, ar1_pars, ar1_estspec = 
-                model_fit(self.fgrid, self.specest, ar1_param_guesses, 
-                          plot_fit=plot, plot_objective=plot,
-                          red_noise_type='ar1', print_result=print_result)
-    
-        pl_nll, pl_pars, pl_estspec = 
-                model_fit(self.fgrid, self.specest, pl_param_guesses, 
-                          plot_fit=plot, plot_objective=plot,
-                          red_noise_type='powerlaw', print_result=print_result)
-    
-        if plot:
-            # Plot best-fit model of each type
-            plot_bestfit(self.fgrid, self.specest, ar1_estspec.x, 
-                         red_noise_type='ar1')
-            plot_objective(self.fgrid, self.specest, 'ar1', 
-                            ar1_nll, oplot_limits_ar1)
-            plot_bestfit(fgrid, specest, pl_estspec.x, 
-                         red_noise_type='powerlaw', loglog=True)
-            plot_objective(fgrid, specest, 'powerlaw', 
-                            pl_nll, oplot_limits_pl)
-    
+        plot = check_Bool(plot, True)
+        print_result = check_Bool(print_result, True)
+        oplot_limits_ar1 = check_oplot_limits(oplot_limits_ar1, 'ar1', quiet=True)
+        oplot_limits_pl = check_oplot_limits(oplot_limits_pl, 'powerlaw', quiet=True)
+
+        self.set_oplot_limits(oplot_limits_ar1)
+        ar1_pars, ar1_nll, ar1_estspec = \
+                self.model_fit(ar1_param_guesses, plot_fit=plot, plot_objective=plot,
+                               red_noise_type='ar1', print_result=print_result, quiet=True)
+
+        self.set_oplot_limits(oplot_limits_pl)
+        pl_pars, pl_nll, pl_estspec = \
+                self.model_fit(pl_param_guesses, plot_fit=plot, plot_objective=plot,
+                               red_noise_type='powerlaw', print_result=print_result, quiet=True)
+
         if ar1_nll <= pl_nll:
             self.red_noise_type = 'ar1'
         else:
             self.red_noise_type = 'powerlaw'
     
         if print_result:
-            print('Best-fit model: ' + model_type)
+            print('Best-fit model: ' + self.red_noise_type)
 
 
-    def FALs(num=1000, red_noise_type='ar1', combine_mode='mean', 
-             guess_pars=ar1_param_guesses, plot_distribution=True,
+    def FALs(self, num_spec_fits=200, num_spec_models=1000, 
+             red_noise_type=None, combine_mode='mean', 
+             guess_pars=ar1_param_guesses, plot_distribution=True, 
              plot_FALs=True, return_WNLLs=False, return_pars=False):
         """compute FALs using Monte Carlo realizations of the time series. 
 
-        Minimum number of Monte Carlo realizations for Monte Carlo is 100.
-        For best results, set num >= 1000 to get 1% false alarm levels. 
-        Set num >= 1000 to get 0.1% false alarm levels. You must have at least
+        Minimum number of Monte Carlo data realizations is 1 (Olafsdottir method).
+        Minimum number of time-domain model realizations 100.
+        For best results, set num_spec_models >= 1000 to get 1% false alarm levels. 
+        Set num >= 10000 to get 0.1% false alarm levels. You must have at least
         num iterations to get a (1/num) false alarm level.
     
         Kwargs:
-            num (int): number of Monte Carlo iterations.
-            red_noise_type (str): name of red noise model type, ar1 or powerlaw.
-            combine_mode (str): method to combine Welch's spectrum estimates, 'median or 'mean'.
+            num_spec_fits (int): number of spectrum model fits to Monte Carlo data realizations.
+            num_spec_models (int): number of time-domain model realizations for FAL calculation.
+            red_noise_type (str/None): name of red noise model type, ar1 or powerlaw.
+            combine_mode (str): method to combine Welch's spectrum estimates, 'median' or 'mean'.
             guess_pars (ndarray): guess parameters for model fitting.
             plot_distribution (bool): if True, plot the resulting NLL distribution.
             plot_FALs (bool): if True, plot power spectrum estimate with FALs.
@@ -446,66 +473,85 @@ class RedNoise:
         """
     
         # Input checks
-        num = check_bootstrap(num)
-        if (num < 100):
-            print('Must set num >= 100 to run Monte Carlo')
+        num_spec_models = check_bootstrap(num_spec_models)
+        if (num_spec_models < 100):
+            print('Must set num_spec_models >= 100 to run Monte Carlo')
             return
+
+        if (not isinstance(num_spec_fits, int) or (num_spec_fits < 1)):
+            print('Not a valid number of model spectrum fits. Defaulting to 200.')
+            num_spec_fits=200
+
+        if red_noise_type is None:
+            red_noise_type = self.red_noise_type
+        else:
+            red_noise_type = check_red_noise_type(red_noise_type)
     
         if not check_param_guesses(guess_pars):
             if red_noise_type == 'ar1':
                 guess_pars = ar1_param_guesses
             else:
                 guess_pars = pl_param_guesses
-    
-        # Make a TimeSeries object with the actual observations in order to verify
-        #   valid segmentation scheme (if Welch) and successful power spectrum estimate
-        base_ts = TimeSeries(self.time, self.obs)
-        if self.Welch:
-            base_ts.segment_data(self.segs, self.Nyquist, oversample=self.oversample, 
-                                 window=self.window, plot_windows=False, quiet=True)
-            if not check_segmented(base_ts.segmented):
-                return
-            base_ts.Welch_powspec(trend=self.trend, trend_type=self.trend_type,
-                                  combine_mode=combine_mode)
-            if not check_Welch_power(base_ts.Welch_pow):
-                return
-        else:
-            base_ts.frequency_grid(self.Nyquist, oversample=self.oversample)
-            base_ts.pow_FT(N_bootstrap=0, quiet=True, window=self.window, 
-                           trend=self.trend, trend_type=self.trend_type,
-                           combine_mode=combine_mode)
-            if not check_power(base_ts.power):
-                return
-    
-        # Now perform the Monte Carlo
-        N = len(self.time)
+
+        sg = self.start_gridpoint
+        N = self.ts.N
         Nf = len(self.fgrid)
-        speciters = np.array((num, Nf))
-        bfpars = np.array((num, 2))
-        wnlls = np.array(num)
-        for i in range(num):
-            obsMC = self.obs + np.random.randn(N) * self.err
-            ts = TimeSeries(self.time, self.obsMC)
-            if Welch:
-                ts.segment_data(segs, self.Nyquist, oversample=self.oversample, 
-                                window=self.window, plot_windows=False, quiet=True)
-                ts.Welch_powspec(trend=self.trend, trend_type=self.trend_type, mode=combine_mode)
-                spec = ts.get_Welch()
-                speciters[i,:] = spec['Welch_power']
+        specmodels = np.zeros((num_spec_models, Nf-sg))
+        bfpars = np.zeros((num_spec_fits, 2))
+        wnlls = np.zeros(num_spec_fits)
+
+        # Save power spectrum of actual observations
+        spec_orig = self.specest
+
+        # Now perform the Monte Carlo
+        for i in range(num_spec_fits):
+            # Fit spectrum models to Monte Carlo realization of observations
+            tsMC = deepcopy(self.ts)
+            tsMC.obs = self.ts.obs + np.random.randn(N) * self.err
+            # Same type of power spectrum estimate for MC realization as for data
+            if self.Welch:
+                tsMC.Welch_powspec(trend=self.trend, trend_type=self.trend_type, 
+                                   mode=self.combine_mode)
+                self.estspec = tsMC.get_Welch()['Welch_power']
             else:
-                ts.frequency_grid(self.Nyquist, oversample=self.oversample)
-                ts.pow_FT(window=self.window, trend=self.trend, trend_type=self.trend_type,
-                          N_bootstrap=0)
-                spec = ts.get_periodogram()
-                speciters[i,:] = spec['periodogram']
-            fr = spec['frequency']
-            speciters[i, :] = pwr
-            wnll, pars, _ = model_fit(fr[self.start_gridpoint:], pwr[self.start_gridpoint:], 
-                                      guess_pars, plot_fit=False, red_noise_type=red_noise_type,
-                                      plot_objective=False, print_result=False)
+                tsMC.pow_FT(trend=self.trend, N_bootstrap=0, quiet=True)
+                self.estspec = tsMC.get_periodogram()['periodogram']
+            # Fit the model power spectrum to the Monte Carlo realization
+            pars, wnll, _ = self.model_fit(guess_pars, plot_fit=False, 
+                                           red_noise_type=red_noise_type,
+                                           plot_objective=False, print_result=False)
             wnlls[i] = wnll
             bfpars[i, :] = pars
+            if i % 50 == 0:
+                print(i, 'fitting iterations finished')
+            # Done with model fits to data realizations
+
+        '''this step is the seriously slow bottleneck'''
+        # Now get time-domain realizations and spectra of fitted models
+        inds = np.random.choice(np.arange(num_spec_fits), size=num_spec_models)
+        for i in range(num_spec_models):
+            if red_noise_type == 'ar1':
+                tdreal = gen_ar1(self.ts.t, *bfpars[inds[i], :])
+            else:
+                tdreal = gen_pl(self.ts.t, *bfpars[inds[i], :], self.fgrid[sg:])
+            # Now estimate its power spectrum in the same way as was done for the data
+            tsmod = deepcopy(self.ts)
+            tsmod.obs = tdreal.astype(complex)
+            if self.Welch:
+                # No detrending for model time series, as models reflect power spectra
+                #  of already detrended time series
+                tsmod.Welch_powspec(trend=False, mode=self.combine_mode)
+                specmodels[i,:] = tsmod.get_Welch()['Welch_power'][sg:]
+            else:
+                tsmod.pow_FT(trend=False, N_bootstrap=0, quiet=True)
+                specmodels[i,:] = tsmod.get_periodogram()['periodogram'][sg:]
+            # Print loop progress
+            if i % 50 == 0:
+                print(i, 'FAL iterations finished')
             # Finished with Monte Carlo
+
+        # Make self.estspec belong to the observations again, not the Monte Carlo iteration
+        self.specest = spec_orig
     
         # Plot the NLL distribution
         if plot_distribution:
@@ -520,12 +566,29 @@ class RedNoise:
             plt.grid(color='0.85')
 
         # Calculate FALs
-        fal5 = np.quantile(speciters, 0.95, axis=0)
-        fal1 = np.quantile(speciters, 0.99, axis=0)
-        fal_dict = {'frequency':fgrid, 'fal5pct':fal5, 'fal1pct':fal1}
-        if num >= 1000:
-            fal01 = np.quantile(speciters, 0.999, axis=0)
+        fal5 = np.quantile(specmodels, 0.95, axis=0)
+        fal1 = np.quantile(specmodels, 0.99, axis=0)
+        fal_dict = {'fal_freq':self.fgrid[sg:], 'fal5pct':fal5, 'fal1pct':fal1}
+        if num_spec_models >= 1000:
+            fal01 = np.quantile(specmodels, 0.999, axis=0)
             fal_dict['fal0.1pct'] = fal01
+        if num_spec_models >= N:
+            fal1oN = np.quantile(specmodels, 1-1/N, axis=0)
+            fal_dict['fal1oN'] = fal1oN
+
+        if plot_FALs:
+            plt.figure(figsize=(9,5))
+            plt.semilogy(self.fgrid[sg:], self.specest[sg:])
+            if num_spec_models >= N:
+                plt.plot(self.fgrid[sg:], fal1oN, label='1/N')
+            if num_spec_models >= 1000:
+                plt.plot(self.fgrid[sg:], fal01, label='0.1%')
+            plt.plot(self.fgrid[sg:], fal1, label='1%')
+            plt.plot(self.fgrid[sg:], fal5, label='5%')
+            plt.grid(color='0.85')
+            plt.legend(title='FALs', loc='center left', bbox_to_anchor=(1, 0.5))
+            plt.xlabel('Frequency')
+            plt.ylabel(r"$\hat{S}(f)$")
 
         if return_WNLLs:
             fal_dict['Monte Carlo NLLs'] = wnlls
