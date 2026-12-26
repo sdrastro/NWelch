@@ -70,6 +70,29 @@ def wnll_pl(params, frequency, specest):
 
     specmod = plspec(frequency, params[0], params[1])
     return sum((np.log(specmod) + (specest/specmod)))
+
+
+def norm_ps(fft_inp, freq, specest, start_ind, Welch=False):
+    """normalize power spectrum estimate on FAL frequency grid.
+
+    Args:
+        fft_inp (ndarray): nfft calculation input data after detrending and windowing.
+        freq (ndarray): grid of non-negative frequencies in nfft calculation.
+        specest (ndarray): power spectrum estimate to be normalized.
+        start_ind (int): index of lowest frequency to be included in FAL calculations.
+        Welch (bool): if True, spectrum estimate used Welch's method, else periodogram.
+
+    Returns:
+        ndarray: power spectrum estimate normalized for FAL frequency grid.  
+    """
+    df = freq[1] - freq[0] # Frequency grid spacing
+    if Welch:
+        yy = np.concatenate(fft_inp).ravel().real
+    else:
+        yy = fft_inp.real
+    frange = freq[-1] - freq[start_ind]
+    ynorm = np.var(yy) / (np.sum(df * specest[start_ind:]) / frange)
+    return specest * ynorm    
     
 
 # Class begins here
@@ -144,9 +167,15 @@ class RedNoise:
         self.start_gridpoint = check_start_gridpoint(start_gridpoint, quiet=quiet)
 
         # TimeSeries object that will be used for the red noise analysis
-        # observations are standardized to have variance 1
         ts = deepcopy(tsinp)
-        ts.obs = ts.obs / np.std(tsinp.obs)
+
+        # Observations are standardized to have variance 1
+        ts.obs = (ts.obs - np.mean(ts.obs)) / np.std(tsinp.obs)
+
+        # To get the correct normalization, the power spectrum estimate must be
+        #  computed on the frequency grid that the FALs will use, [start_gridpoint:]
+        # The problem is the power law. With the AR(1), you can use zero frequency
+        #  in the grid and not have normalization problems.
 
         if self.Welch:
             self.trend = tsinp.Welch_trend
@@ -156,17 +185,21 @@ class RedNoise:
                              mode=self.combine_mode)
             pspec = ts.get_Welch()
             self.fgrid = pspec['frequency']
-            self.specest = pspec['Welch_power']
-            
+            self.specest = norm_ps(ts.Welch_fft_input_data, self.fgrid, pspec['Welch_power'], 
+                                   self.start_gridpoint, Welch=True)
+          
         else:
             self.trend = tsinp.trend
             self.trend_type = tsinp.trend_type
-            self.fgrid = tsinp.powfgrid
-            ts.pow_FT(window=tsinp.window, trend=self.trend, 
-                      trend_type=self.trend_type, N_bootstrap=0, quiet=True)
-            self.specest = ts.get_periodogram()['periodogram']
+            ts.pow_FT(window=tsinp.window, trend=self.trend, trend_type=self.trend_type, 
+                      N_bootstrap=0, quiet=True)
+            pgram = ts.get_periodogram()
+            self.fgrid = pgram['frequency']
+            self.specest = norm_ps(ts.fft_input_data, self.fgrid, pgram['periodogram'],
+                                   self.start_gridpoint, Welch=False)
 
         self.ts = ts
+        # Done
     
 
     def model_fit(self, guess_pars, red_noise_type=None, plot_fit=True, 
@@ -441,7 +474,7 @@ class RedNoise:
             print('Best-fit model: ' + self.red_noise_type)
 
 
-    def FALs(self, num_spec_fits=200, num_spec_models=1000, 
+    def FALs(self, num_spec_fits=1000, num_spec_models=1000, 
              red_noise_type=None, combine_mode='mean', 
              guess_pars=ar1_param_guesses, plot_distribution=True, 
              plot_FALs=True, return_WNLLs=False, return_pars=False):
@@ -473,7 +506,6 @@ class RedNoise:
         """
     
         # Input checks
-        num_spec_models = check_bootstrap(num_spec_models)
         if (num_spec_models < 100):
             print('Must set num_spec_models >= 100 to run Monte Carlo')
             return
@@ -505,48 +537,62 @@ class RedNoise:
 
         # Now perform the Monte Carlo
         for i in range(num_spec_fits):
-            # Fit spectrum models to Monte Carlo realization of observations
+            # TimeSeries object for Monte Carlo loop
             tsMC = deepcopy(self.ts)
+            # Fit spectrum models to Monte Carlo realization of observations
             tsMC.obs = self.ts.obs + np.random.randn(N) * self.err
             # Same type of power spectrum estimate for MC realization as for data
             if self.Welch:
                 tsMC.Welch_powspec(trend=self.trend, trend_type=self.trend_type, 
                                    mode=self.combine_mode)
-                self.estspec = tsMC.get_Welch()['Welch_power']
+                tsMC_rslt = tsMC.get_Welch()
+                self.specest = norm_ps(tsMC.Welch_fft_input_data, tsMC_rslt['frequency'], 
+                                       tsMC_rslt['Welch_power'], sg, Welch=True)
             else:
-                tsMC.pow_FT(trend=self.trend, N_bootstrap=0, quiet=True)
-                self.estspec = tsMC.get_periodogram()['periodogram']
+                tsMC.pow_FT(trend=self.trend, trend_type=self.trend_type, N_bootstrap=0, 
+                            quiet=True)
+                tsMC_rslt = tsMC.get_periodogram()
+                self.specest = norm_ps(tsMC.fft_input_data, tsMC_rslt['frequency'], 
+                                       tsMC_rslt['periodogram'], sg, Welch=False)
             # Fit the model power spectrum to the Monte Carlo realization
             pars, wnll, _ = self.model_fit(guess_pars, plot_fit=False, 
                                            red_noise_type=red_noise_type,
                                            plot_objective=False, print_result=False)
             wnlls[i] = wnll
             bfpars[i, :] = pars
-            if i % 50 == 0:
+            if i % 100 == 0:
                 print(i, 'fitting iterations finished')
             # Done with model fits to data realizations
 
-        '''this step is the seriously slow bottleneck'''
         # Now get time-domain realizations and spectra of fitted models
-        inds = np.random.choice(np.arange(num_spec_fits), size=num_spec_models)
+        inds = np.random.choice(num_spec_fits, num_spec_models)
         for i in range(num_spec_models):
             if red_noise_type == 'ar1':
-                tdreal = gen_ar1(self.ts.t, *bfpars[inds[i], :])
+                tdrealiz = gen_ar1(self.ts.t, *bfpars[inds[i], :])
             else:
-                tdreal = gen_pl(self.ts.t, *bfpars[inds[i], :], self.fgrid[sg:])
+                tdrealiz = gen_pl(self.ts.t, *bfpars[inds[i], :], self.fgrid[sg:])
+            # Make sure the mean is 0
+            tdrealiz -= np.mean(tdrealiz)
             # Now estimate its power spectrum in the same way as was done for the data
             tsmod = deepcopy(self.ts)
-            tsmod.obs = tdreal.astype(complex)
+            tsmod.obs = tdrealiz.astype(complex)
             if self.Welch:
                 # No detrending for model time series, as models reflect power spectra
                 #  of already detrended time series
-                tsmod.Welch_powspec(trend=False, mode=self.combine_mode)
-                specmodels[i,:] = tsmod.get_Welch()['Welch_power'][sg:]
+                tsmod.Welch_powspec(trend=self.trend, trend_type=self.trend_type, 
+                                    mode=self.combine_mode)
+                tsmod_rslt = tsmod.get_Welch()
+                speciter = norm_ps(tsmod.Welch_fft_input_data, tsmod_rslt['frequency'], 
+                                   tsmod_rslt['Welch_power'], sg, Welch=True)
             else:
-                tsmod.pow_FT(trend=False, N_bootstrap=0, quiet=True)
-                specmodels[i,:] = tsmod.get_periodogram()['periodogram'][sg:]
+                tsmod.pow_FT(trend=self.trend, trend_type=self.trend_type, N_bootstrap=0, 
+                             quiet=True)
+                tsmod_rslt = tsmod.get_periodogram()
+                speciter = norm_ps(tsmod.fft_input_data, tsmod_rslt['frequency'], 
+                                   tsmod_rslt['periodogram'], sg, Welch=False)
+            specmodels[i,:] = speciter[sg:]
             # Print loop progress
-            if i % 50 == 0:
+            if i % 100 == 0:
                 print(i, 'FAL iterations finished')
             # Finished with Monte Carlo
 
@@ -568,7 +614,8 @@ class RedNoise:
         # Calculate FALs
         fal5 = np.quantile(specmodels, 0.95, axis=0)
         fal1 = np.quantile(specmodels, 0.99, axis=0)
-        fal_dict = {'fal_freq':self.fgrid[sg:], 'fal5pct':fal5, 'fal1pct':fal1}
+        fal_dict = {'fal_freq':self.fgrid[sg:], 'norm_spec':self.specest[sg:], 
+                    'fal5pct':fal5, 'fal1pct':fal1}
         if num_spec_models >= 1000:
             fal01 = np.quantile(specmodels, 0.999, axis=0)
             fal_dict['fal0.1pct'] = fal01

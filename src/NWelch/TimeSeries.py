@@ -242,7 +242,7 @@ class TimeSeries:
                 print("the Nyquist frequency associated with the median timestep.")
                 print("Make sure that makes sense for your dataset.")
         self.fgrid = np.linspace(-Nyquist, Nyquist, num=2*self.nf+1, endpoint=True)
-        self.powfgrid = self.fgrid[self.nf:]
+        self.powgrid = self.fgrid[self.nf:]
         
         
     def pow_FT(self, window='None', trend=True, trend_type='linear', 
@@ -321,18 +321,19 @@ class TimeSeries:
                 self.win_coeffs = np.ones(self.N)
 
         # Window the observations
-        data = self.win_coeffs * data
+        self.fft_input_data = self.win_coeffs * data
 
         # Transform (not normalized)
-        self.ft = nfft(self.t, data, self.fgrid)
+        self.ft = nfft(self.t, self.fft_input_data, self.fgrid)
         
         # Compute the power spectrum
         self.power = np.abs(self.ft[self.nf:])**2
         
         if norm:
             # Normalize: mean(Power_i * df) = variance(data)
-            df = self.powfgrid[1] - self.powfgrid[0]
-            norm = np.var(data.real) / (np.sum(df * self.power) / self.powfgrid[-1])
+            df = self.powgrid[1] - self.powgrid[0]
+            norm = np.var(self.fft_input_data.real) / \
+                   (np.sum(df * self.power) / self.powgrid[-1])
             self.power *= norm
         
         # Bootstrap for false alarm thresholds
@@ -365,7 +366,7 @@ class TimeSeries:
         computed = check_power(self.power)
         if not computed:
             return
-        return {'frequency': self.powfgrid, 'periodogram': self.power}
+        return {'frequency': self.powgrid, 'periodogram': self.power}
     
     
     def get_Fourier(self):
@@ -599,7 +600,7 @@ class TimeSeries:
         norm = check_Bool(norm, True)
 
         autospec = []
-        fft_input_data = []
+        self.Welch_fft_input_data = []
         Welch_Fourier_coeffs = []
 
         # Get power spectrum associated with each segment
@@ -622,7 +623,7 @@ class TimeSeries:
                 data = data - trendcurve(time)
                 
             data = self.Welch_win_coeffs[i] * data  # Apply window
-            fft_input_data.append(data)
+            self.Welch_fft_input_data.append(data)
             # Segment transform (not normalized)
             seg_ft = nfft(time, data, self.Welch_fgrid)
             Welch_Fourier_coeffs.append(seg_ft)
@@ -643,8 +644,9 @@ class TimeSeries:
         # Normalize the periodogram with Parseval's theorem:
         #   mean(df * power density_i) = time domain variance
         if norm:
-            yy = np.concatenate(fft_input_data).ravel() 
-            xnorm = np.var(yy) / (np.sum(self.Welch_powgrid[1] * self.Welch_pow) / self.Welch_powgrid[-1])
+            yy = np.concatenate(self.Welch_fft_input_data).ravel().real
+            xnorm = np.var(yy) / (np.sum(self.Welch_powgrid[1] * self.Welch_pow) / \
+                                  self.Welch_powgrid[-1])
             self.Welch_pow *= xnorm
         # Done
         
@@ -751,7 +753,7 @@ class TimeSeries:
 
         alpha = 0.05 # null hypothesis will be rejected at 5% level
         if not Welch:
-            numf = len(self.powfgrid)
+            numf = len(self.powgrid)
             norm_per = self.power / np.sum(self.power)
         else:
             numf = len(self.Welch_powgrid)
@@ -807,7 +809,7 @@ class TimeSeries:
         yscale = check_plot_scale(yscale)
 
         winfunc = np.abs(nfft(self.t, self.win_coeffs.astype(complex), self.fgrid))**2
-        winfunc_norm = np.sum(winfunc * self.powfgrid[1])
+        winfunc_norm = np.sum(winfunc * self.powgrid[1])
         winfunc /= winfunc_norm
         self.window_function = winfunc
         # 6-dB bandwidth
@@ -998,7 +1000,7 @@ class TimeSeries:
                 if (self.N_Welch_bootstrap >= 10000):
                     f01 = self.Welch_false_alarm_01
         else:
-            x = self.powfgrid
+            x = self.powgrid
             y = self.power
             if (show_thresholds and (self.N_bootstrap >= 100)):
                 f5 = self.false_alarm_5
@@ -1050,7 +1052,7 @@ class TimeSeries:
             return
 
         header = "Standard, non-uniform FFT-based periodogram" + \
-                 "\nChosen Nyquist frequency: {}".format(self.powfgrid[-1]) + \
+                 "\nChosen Nyquist frequency: {}".format(self.powgrid[-1]) + \
                  "\nRayleigh resolution: {}".format(self.Rayleigh) + \
                  "\nDetrended: {}".format(self.trend) + \
                  "\nTrend type: " + self.trend_type + \
@@ -1062,7 +1064,7 @@ class TimeSeries:
                 header = header + "\n0.1% FAP (bootstrap): {}".format(self.false_alarm_01)
         header = header + "\nWindow applied: {}".format(self.window)
         header = header + "\nfrequency, power"
-        output = np.column_stack((self.powfgrid, self.power))
+        output = np.column_stack((self.powgrid, self.power))
         np.savetxt(filename, output, fmt='%.8e', delimiter=',', header=header)
 
 
